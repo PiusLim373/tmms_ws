@@ -118,7 +118,12 @@ export function QuadrupedWidget({ heldKeys, blocked, onPause, onNavigateDashboar
     lastCmdRef.current = { lx, ly, az, safe }
   }, [])
 
-  // Zero on the topic that last carried motion, so a mode switch can't strand it there.
+  // Zero on the topic that last carried motion, so a mode switch can't"/api/sport/response", 1,
+        [&response_promise, api_id](const typename Response::SharedPtr data) {
+          if (data->header.identity.api_id == api_id) {
+            response_promise.set_value(data);
+          }
+        }); strand it there.
   const stopLast = useCallback(() => {
     const { lx, ly, az, safe } = lastCmdRef.current
     if (lx === 0 && ly === 0 && az === 0) return

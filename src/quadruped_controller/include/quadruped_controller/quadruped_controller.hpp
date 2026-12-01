@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <chrono>
 
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
@@ -71,6 +72,7 @@ private:
   // unpaused, so callers can bail out early with a consistent message.
   bool isPaused();
   bool rejectUnlessPaused(std::string & message);
+  bool recoveryPending();
   // Zeroes the three input timestamps so no cached command survives a mode switch.
   // Caller must hold vel_mutex_.
   void staleAllInputsLocked();
@@ -81,6 +83,14 @@ private:
   SportClient sport_req_;
 
   enum class ControlMode { kMove, kPose };
+
+  // update after software upgrade on 30 Nov 2026, to avoid a race between the recovery_stand command and the balance_stand command that follows it. The recovery_stand command takes a few seconds
+
+  enum class StandLockTransition{ kNone, kWaitingForRecovery,};
+
+  StandLockTransition stand_lock_transition_{StandLockTransition::kNone};
+  std::chrono::steady_clock::time_point recovery_started_at_;
+  std::mutex stand_lock_mutex_;
 
   // All protected by vel_mutex_
   geometry_msgs::msg::Twist ui_twist_;
@@ -118,6 +128,12 @@ private:
 
   uint8_t mode_{0};
   uint8_t battery_soc_{0};
+
+  std::mutex sport_feedback_mutex_;
+  uint8_t latest_sport_mode_{0};
+  bool have_sport_feedback_{false};
+  std::chrono::steady_clock::time_point last_sport_feedback_time_;
+
   // The robot's pose IN THE MAP FRAME, mirrored from /amcl_pose. Stays default-constructed
   // (origin, identity) until AMCL first publishes, so before localization it reads as the
   // map origin rather than as unknown.

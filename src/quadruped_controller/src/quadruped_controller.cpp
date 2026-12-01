@@ -142,6 +142,7 @@ QuadrupedController::QuadrupedController()
     std::bind(&QuadrupedController::quadrupedPauseCallback, this,
       std::placeholders::_1, std::placeholders::_2));
 
+  // HERE IS THE API CALLS TO UNITREE'S SPORT SERVICE
   motion_switcher_pub_ = create_publisher<unitree_api::msg::Request>(
     "/api/motion_switcher/request", rclcpp::QoS(10));
 
@@ -238,6 +239,12 @@ bool QuadrupedController::rejectUnlessPaused(std::string & message)
   return true;
 }
 
+bool QuadrupedController::recoveryPending()
+{
+  std::lock_guard<std::mutex> lock(stand_lock_mutex_);
+  return stand_lock_transition_ == StandLockTransition::kWaitingForRecovery;
+}
+
 void QuadrupedController::staleAllInputsLocked()
 {
   // Backdate every input so nothing cached before the switch can drive the robot after
@@ -251,6 +258,7 @@ void QuadrupedController::staleAllInputsLocked()
 
 void QuadrupedController::cmdVelUiCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
 {
+  if (recoveryPending()) return;
   std::lock_guard<std::mutex> lock(vel_mutex_);
   if (!paused_) {
     return;
@@ -261,6 +269,7 @@ void QuadrupedController::cmdVelUiCallback(const geometry_msgs::msg::Twist::Shar
 
 void QuadrupedController::cmdVelTeleopCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
 {
+  if (recoveryPending()) return;
   std::lock_guard<std::mutex> lock(vel_mutex_);
   if (!paused_) {
     return;
@@ -357,40 +366,48 @@ void QuadrupedController::assistedTeleopTimerCallback()
 
 void QuadrupedController::sportStateCallback(
   const unitree_go::msg::SportModeState::SharedPtr msg)
-{
-  mode_ = msg->mode;
+  {
+    {
+    std::lock_guard<std::mutex> lock(sport_feedback_mutex_);
+    latest_sport_mode_ = msg->mode;
+    last_sport_feedback_time_ = std::chrono::steady_clock::now();
+    have_sport_feedback_ = true;
+    }
 
-  // msg->position is NOT used for quadruped_main_status.pose. It is the B2's own
-  // leg/IMU dead reckoning, zeroed at power-on and expressed in the robot's internal
-  // odom frame -- it never sees AMCL, so it cannot answer "where am I on the map" and
-  // plotting it against a map's origin/resolution is only right while odom agrees with
-  // map. That field comes from /amcl_pose; see amclPoseCallback.
-  //
-  // base_footprint -> base_link carries only the body's height/tilt above the
-  // flat ground plane; base_footprint's own planar pose comes from /dog_odom
-  // (see dogOdomCallback), so yaw is intentionally dropped here.
-  tf2::Quaternion body_q(
-    msg->imu_state.quaternion[1], msg->imu_state.quaternion[2],
-    msg->imu_state.quaternion[3], msg->imu_state.quaternion[0]);
-  double roll, pitch, yaw;
-  tf2::Matrix3x3(body_q).getRPY(roll, pitch, yaw);
+    
+    mode_ = msg->mode;
 
-  tf2::Quaternion tilt_q;
-  tilt_q.setRPY(roll, pitch, 0.0);
+    // msg->position is NOT used for quadruped_main_status.pose. It is the B2's own
+    // leg/IMU dead reckoning, zeroed at power-on and expressed in the robot's internal
+    // odom frame -- it never sees AMCL, so it cannot answer "where am I on the map" and
+    // plotting it against a map's origin/resolution is only right while odom agrees with
+    // map. That field comes from /amcl_pose; see amclPoseCallback.
+    //
+    // base_footprint -> base_link carries only the body's height/tilt above the
+    // flat ground plane; base_footprint's own planar pose comes from /dog_odom
+    // (see dogOdomCallback), so yaw is intentionally dropped here.
+    tf2::Quaternion body_q(
+      msg->imu_state.quaternion[1], msg->imu_state.quaternion[2],
+      msg->imu_state.quaternion[3], msg->imu_state.quaternion[0]);
+    double roll, pitch, yaw;
+    tf2::Matrix3x3(body_q).getRPY(roll, pitch, yaw);
 
-  geometry_msgs::msg::TransformStamped t;
-  t.header.stamp = this->now();
-  t.header.frame_id = "base_footprint";
-  t.child_frame_id = "base_link";
-  t.transform.translation.x = 0.0;
-  t.transform.translation.y = 0.0;
-  t.transform.translation.z = msg->body_height;
-  t.transform.rotation.x = tilt_q.x();
-  t.transform.rotation.y = tilt_q.y();
-  t.transform.rotation.z = tilt_q.z();
-  t.transform.rotation.w = tilt_q.w();
-  tf_broadcaster_->sendTransform(t);
-}
+    tf2::Quaternion tilt_q;
+    tilt_q.setRPY(roll, pitch, 0.0);
+
+    geometry_msgs::msg::TransformStamped t;
+    t.header.stamp = this->now();
+    t.header.frame_id = "base_footprint";
+    t.child_frame_id = "base_link";
+    t.transform.translation.x = 0.0;
+    t.transform.translation.y = 0.0;
+    t.transform.translation.z = msg->body_height;
+    t.transform.rotation.x = tilt_q.x();
+    t.transform.rotation.y = tilt_q.y();
+    t.transform.rotation.z = tilt_q.z();
+    t.transform.rotation.w = tilt_q.w();
+    tf_broadcaster_->sendTransform(t);
+  }
 
 void QuadrupedController::lowStateCallback(
   const unitree_go::msg::LowState::SharedPtr msg)
@@ -461,10 +478,51 @@ void QuadrupedController::clockTimerCallback()
 
 void QuadrupedController::mainStatusTimerCallback()
 {
+  bool pending;
+  std::chrono::steady_clock::time_point started;
+  {
+    std::lock_guard<std::mutex> lock(stand_lock_mutex_);
+    pending = stand_lock_transition_ == StandLockTransition::kWaitingForRecovery;
+    started = recovery_started_at_;
+  }
+  if (pending) {
+    bool fresh;
+    uint8_t observed_mode;
+    {
+      std::lock_guard<std::mutex> lock(sport_feedback_mutex_);
+      observed_mode = latest_sport_mode_;
+      fresh = have_sport_feedback_ &&
+        (std::chrono::steady_clock::now() - last_sport_feedback_time_ < 1s);
+    }
+    const bool elapsed = std::chrono::steady_clock::now() - started >= 10s;
+    if (!fresh || elapsed) {
+      {
+        std::lock_guard<std::mutex> lock(vel_mutex_);
+        staleAllInputsLocked();
+        input_was_fresh_ = false;
+      }
+      {
+        std::lock_guard<std::mutex> lock(stand_lock_mutex_);
+        stand_lock_transition_ = StandLockTransition::kNone;
+      }
+      if (fresh && observed_mode == 6) {
+        unitree_api::msg::Request req;
+        sport_req_.StandUp(req);
+        RCLCPP_INFO(get_logger(), "Recovery delay elapsed; StandUp requested");
+      } else if (!fresh) {
+        RCLCPP_ERROR(get_logger(), "Recovery wait cancelled: sport feedback is stale");
+      } else {
+        RCLCPP_ERROR(get_logger(), "Recovery wait cancelled: expected mode 6, received %u",
+          static_cast<unsigned int>(observed_mode));
+      }
+      pending = false;
+    }
+  }
   tmms_msgs::msg::QuadrupedMainStatus status;
   status.pose = pose_;
   status.battery_percentage = battery_soc_;
-  status.robot_mode = modeToString(mode_);
+  status.robot_mode = pending ? tmms_msgs::msg::QuadrupedMainStatus::RECOVERY_STAND :
+    modeToString(mode_);
   {
     std::lock_guard<std::mutex> lock(vel_mutex_);
     status.is_paused = paused_;
@@ -492,6 +550,7 @@ std::string QuadrupedController::modeToString(uint8_t mode) const
     case 6: return Status::JOINT_LOCK;
     case 7: return Status::DAMPING;
     case 8: return Status::RECOVERY_STAND;
+    case 9: return Status::BALANCE_STAND;
     case 10: return Status::SIT;
     case 11: return Status::FRONT_FLIP;
     case 12: return Status::FRONT_JUMP;
@@ -502,6 +561,7 @@ std::string QuadrupedController::modeToString(uint8_t mode) const
 
 void QuadrupedController::moveTimerCallback()
 {
+  if (recoveryPending()) return;
   float lx, ly, az;
   ControlMode mode;
   bool publish_move;
@@ -593,6 +653,26 @@ void QuadrupedController::deactivatePose()
 
 bool QuadrupedController::executeCmd(const std::string & cmd, std::string & message)
 {
+  if (recoveryPending()) {
+    message = "Command refused: recovery wait is in progress";
+    return false;
+  }
+  // take a snapshot of the latest sport mode and whether the feedback is fresh, so that we can make decisions based on that without holding the lock for too long.
+  uint8_t observed_mode;
+  bool feedback_is_fresh;
+
+  {
+    std::lock_guard<std::mutex> lock(sport_feedback_mutex_);
+
+    observed_mode = latest_sport_mode_;
+
+    feedback_is_fresh =
+      have_sport_feedback_ &&
+      (std::chrono::steady_clock::now() - last_sport_feedback_time_
+        < std::chrono::seconds(1));
+  }
+
+
   unitree_api::msg::Request req;
   if (cmd == "stand_down") {
     sport_req_.StandDown(req);
@@ -601,11 +681,33 @@ bool QuadrupedController::executeCmd(const std::string & cmd, std::string & mess
     message = "Standing down";
     RCLCPP_INFO(get_logger(), "Stand down");
   } else if (cmd == "stand_up") {
-    sport_req_.StandUp(req);
-    publishBodyHeight(0.0f);
-    deactivatePose();
-    message = "Standing up (joint lock)";
-    RCLCPP_INFO(get_logger(), "Stand up");
+    if (feedback_is_fresh && observed_mode == 7) {
+      publishBodyHeight(0.0f);
+      deactivatePose();
+      {
+        std::lock_guard<std::mutex> lock(vel_mutex_);
+        staleAllInputsLocked();
+        input_was_fresh_ = false;
+      }
+      sport_req_.RecoveryStand(req);
+      {
+        std::lock_guard<std::mutex> lock(stand_lock_mutex_);
+        stand_lock_transition_ = StandLockTransition::kWaitingForRecovery;
+        recovery_started_at_ = std::chrono::steady_clock::now();
+      }
+      message = "Recovery requested; waiting 10 seconds before stand lock";
+    } else if (feedback_is_fresh && observed_mode == 9) {
+      publishBodyHeight(0.0f);
+      deactivatePose();
+      sport_req_.StandUp(req);
+      message = "Stand lock requested";
+    } else if (feedback_is_fresh && observed_mode == 6) {
+      message = "Robot already reports stand lock";
+    } else {
+      message = "Stand lock refused: robot state is unknown or transitioning";
+      return false;
+    }
+
   } else if (cmd == "balance_stand") {
     bool skip_motion_switcher_call;
     {
@@ -743,6 +845,11 @@ void QuadrupedController::quadrupedPoseCallback(
   const tmms_msgs::srv::PoseTrigger::Request::SharedPtr req,
   tmms_msgs::srv::PoseTrigger::Response::SharedPtr res)
 {
+  if (recoveryPending()) {
+    res->success = false;
+    res->message = "Command refused: recovery wait is in progress";
+    return;
+  }
   if (rejectUnlessPaused(res->message)) {
     res->success = false;
     return;
@@ -771,6 +878,11 @@ void QuadrupedController::quadrupedHeightCallback(
   const tmms_msgs::srv::FloatTrigger::Request::SharedPtr req,
   tmms_msgs::srv::FloatTrigger::Response::SharedPtr res)
 {
+  if (recoveryPending()) {
+    res->success = false;
+    res->message = "Command refused: recovery wait is in progress";
+    return;
+  }
   if (rejectUnlessPaused(res->message)) {
     res->success = false;
     return;
