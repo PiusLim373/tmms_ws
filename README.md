@@ -17,6 +17,7 @@ src/
 app/
 ├── tmms_ui/              # React + Vite web UI + Express backend (docker container)
 ├── tmms_ws/               # Runtime deploy config for the core ROS2 container: compose, entrypoint, supervisor conf, rosbag rotation cron
+│   └── timesync/          # pc5 boot-time clock sync from pc1 (see its README)
 └── tmms_lichtblick/       # Lichtblick mcap/rosbag viewer container config
 devops/
 ├── tmms_ws.Dockerfile           # Build/runtime image for the core ROS2 workspace
@@ -238,6 +239,13 @@ Set up supervisor (auto-launches/manages the containers on bootup and during run
 ln -s /home/unitree/.htxgrrt/bin/tmms_ws/tmms_supervisor.conf /etc/supervisor/conf.d/tmms_supervisor.conf
 sudo supervisorctl reread
 sudo supervisorctl reload
+```
+
+Set up the boot-time clock sync. pc5 has no working battery-backed clock and boots at 1970, so supervisor is made to wait until pc5 has synced from pc1. See [app/tmms_ws/timesync/README.md](app/tmms_ws/timesync/README.md):
+
+```bash
+# inside robot PC5
+cd /home/unitree/.htxgrrt/bin/tmms_ws/timesync && sudo ./install.sh
 ```
 
 With the folder structure and supervisor config in place, the software binaries can now be deployed into these folders — see [Incremental Updates](#incremental-updates) below.

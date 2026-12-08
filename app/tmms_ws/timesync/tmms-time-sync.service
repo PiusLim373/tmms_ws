@@ -1,0 +1,15 @@
+[Unit]
+Description=TMMS: sync clock from pc1 before supervisor and docker start the stack
+After=chrony.service rc-local.service network.target
+# docker restarts unless-stopped containers (tmms_ui, tmms_c2) on its own
+Before=time-sync.target supervisor.service docker.service
+Wants=time-sync.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/bin/tmms_time_sync.py
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

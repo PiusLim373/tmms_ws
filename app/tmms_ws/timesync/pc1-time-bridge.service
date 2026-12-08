@@ -1,0 +1,11 @@
+[Unit]
+Description=TMMS: feed pc1 time to chrony (refclock SOCK)
+After=chrony.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/pc1_time_bridge.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
