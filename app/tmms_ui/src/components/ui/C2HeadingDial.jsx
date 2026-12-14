@@ -14,7 +14,12 @@ export function C2HeadingDial({ yaw, isSet, onChange, onClear, disabled = false 
     const dx = ev.clientX - (rect.left + rect.width / 2)
     const dy = ev.clientY - (rect.top + rect.height / 2)
     let next = Math.atan2(-dy, dx)
-    if (ev.shiftKey) {
+    if (ev.shiftKey) {export function RobotCard({
+  live, status, robot, segmentText, isPaused, busy, cancelOff, result,
+  onRobotMap, robotMapKnown, onLocate,
+  reloc, posePin, mapName, mapMismatch, locFault, relocBlocked,
+  onRelocStart, onRelocCancel, onRelocSend, onPause, onCancel,
+})
       const step = Math.PI / 12
       next = Math.round(next / step) * step
     }

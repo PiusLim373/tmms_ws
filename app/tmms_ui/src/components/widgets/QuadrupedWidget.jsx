@@ -69,25 +69,16 @@ export function QuadrupedWidget({ heldKeys, blocked, onPause, onNavigateDashboar
   // "locomotion" carries no new information (it's transitional across any mode
   // switch), so hold onto the last resolved stage instead of re-mapping it.
   //
-  // "pose" is ambiguous: the robot reports it both while actually bent down and
-  // (per unconfirmed hardware observation) possibly still after cycling back to
-  // Walk. Until that's root-caused, fall back to the last gear the operator
-  // actually clicked to disambiguate — defaulting to the safer Bend Down when
-  // there's no click to trust yet (e.g. right after a page load).
+  // Keep displaying Bend Down until robot feedback confirms the transition to Walk.
   const [resolvedMode, setResolvedMode] = useState(undefined)
-  const [modeUncertain, setModeUncertain] = useState(false)
-  const lastCommandedGearRef = useRef(undefined)
   useEffect(() => {
     if (!statusActive) return
     const raw = statusMsg?.robot_mode
     if (raw === 'locomotion') return
     if (raw === 'pose') {
-      const last = lastCommandedGearRef.current
-      setResolvedMode(last === 3 || last === 4 ? last : 4)
-      setModeUncertain(last !== 4)
+      setResolvedMode(4)
       return
     }
-    setModeUncertain(false)
     setResolvedMode(MODE_FROM_STRING[raw])
   }, [statusActive, statusMsg])
 
@@ -118,12 +109,7 @@ export function QuadrupedWidget({ heldKeys, blocked, onPause, onNavigateDashboar
     lastCmdRef.current = { lx, ly, az, safe }
   }, [])
 
-  // Zero on the topic that last carried motion, so a mode switch can't"/api/sport/response", 1,
-        [&response_promise, api_id](const typename Response::SharedPtr data) {
-          if (data->header.identity.api_id == api_id) {
-            response_promise.set_value(data);
-          }
-        }); strand it there.
+  // Zero on the topic that last carried motion, so a mode switch cannot strand it there.
   const stopLast = useCallback(() => {
     const { lx, ly, az, safe } = lastCmdRef.current
     if (lx === 0 && ly === 0 && az === 0) return
@@ -249,7 +235,6 @@ export function QuadrupedWidget({ heldKeys, blocked, onPause, onNavigateDashboar
 
   function confirmModeChange() {
     const cmd = MODE_SERVICE_CMD[pendingMode]
-    lastCommandedGearRef.current = pendingMode
     setModalOpen(false)
     setServiceStatus({ loading: true, lastResult: null })
     callService(
@@ -400,7 +385,6 @@ export function QuadrupedWidget({ heldKeys, blocked, onPause, onNavigateDashboar
                     mode={actualMode}
                     onModeChange={requestModeChange}
                     disabled={serviceStatus.loading}
-                    uncertain={modeUncertain}
                   />
                 </div>
                 <div className="flex flex-col gap-3" style={{ flex: 1, minWidth: 0 }}>

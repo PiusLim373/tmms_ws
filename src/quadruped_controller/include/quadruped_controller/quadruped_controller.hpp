@@ -5,6 +5,7 @@
 #include <mutex>
 #include <string>
 #include <chrono>
+#include <atomic>
 
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
@@ -77,12 +78,19 @@ private:
   // Caller must hold vel_mutex_.
   void staleAllInputsLocked();
   std::string modeToString(uint8_t mode) const;
+  void publishB2Euler(float roll, float pitch, float yaw);
   void publishBodyHeight(float height);
+  // Caller must hold vel_mutex_.
+  void beginPoseReturnLocked();
   void deactivatePose();
+  bool startPose(float roll, float pitch, float yaw, std::string & message, bool lower_body = false);
 
   SportClient sport_req_;
 
-  enum class ControlMode { kMove, kPose };
+  enum class ControlMode {
+    kMove, kStopping, kWaitingForPose, kPose, kReturning, kSettling,
+    kWaitingForStandLock, kWaitingForWalk, kBlocked
+  };
 
   // update after software upgrade on 30 Nov 2026, to avoid a race between the recovery_stand command and the balance_stand command that follows it. The recovery_stand command takes a few seconds
 
@@ -124,7 +132,20 @@ private:
   float pose_roll_{0.0f};
   float pose_pitch_{0.0f};
   float pose_yaw_{0.0f};
+  float commanded_roll_{0.0f};
+  float commanded_pitch_{0.0f};
+  float commanded_yaw_{0.0f};
+  bool pose_target_sent_{false};
+  bool pose_lower_body_{false};
+  float return_start_roll_{0.0f};
+  float return_start_pitch_{0.0f};
+  float return_start_yaw_{0.0f};
+  float return_start_height_{0.0f};
+  std::chrono::steady_clock::time_point pose_transition_started_;
   std::mutex vel_mutex_;
+
+  // Last height target sent by this controller; the robot may not have reached it yet.
+  std::atomic<float> last_body_height_{0.0f};
 
   uint8_t mode_{0};
   uint8_t battery_soc_{0};
@@ -132,6 +153,7 @@ private:
   std::mutex sport_feedback_mutex_;
   uint8_t latest_sport_mode_{0};
   bool have_sport_feedback_{false};
+  bool sport_stationary_{false};
   std::chrono::steady_clock::time_point last_sport_feedback_time_;
 
   // The robot's pose IN THE MAP FRAME, mirrored from /amcl_pose. Stays default-constructed
