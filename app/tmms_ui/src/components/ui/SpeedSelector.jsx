@@ -7,7 +7,7 @@ export function SpeedSelector({ speed, onChange, disabled }) {
       <span
         style={{
           fontFamily: 'var(--font-mono)',
-          fontSize: 10,
+          fontSize: 12,
           color: 'var(--text-dim)',
           letterSpacing: '0.06em',
           marginBottom: 4,
@@ -26,7 +26,7 @@ export function SpeedSelector({ speed, onChange, disabled }) {
               width: '100%',
               padding: '10px 14px',
               fontFamily: 'var(--font-mono)',
-              fontSize: 12,
+              fontSize: 14,
               letterSpacing: '0.08em',
               textTransform: 'uppercase',
               textAlign: 'center',

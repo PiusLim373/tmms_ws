@@ -45,7 +45,8 @@ export function JoystickDisplay({ x = 0, y = 0, label = '', hints, size = 160, m
         <span
           style={{
             fontFamily: 'var(--font-mono)',
-            fontSize: 9,
+            // fontSize: 9,
+            fontsize: 11,
             color: 'var(--text-dim)',
             letterSpacing: '0.08em',
             textTransform: 'uppercase',
@@ -213,7 +214,8 @@ export function AxisKnob({ label, value = 0, onChange, orientation = 'v', maxVal
       <span
         style={{
           fontFamily: 'var(--font-mono)',
-          fontSize: 9,
+          // fontSize: 9,
+          fontsize: 11,
           color: 'var(--text-dim)',
           letterSpacing: '0.06em',
           flexShrink: 0,
@@ -301,7 +303,8 @@ export function AxisKnob({ label, value = 0, onChange, orientation = 'v', maxVal
       <span
         style={{
           fontFamily: 'var(--font-mono)',
-          fontSize: 9,
+          // fontSize: 9,
+          fontsize: 11,
           color: 'var(--text-h)',
           fontVariantNumeric: 'tabular-nums',
           flexShrink: 0,

@@ -377,17 +377,20 @@ export function QuadrupedWidget({ heldKeys, blocked, onPause, onNavigateDashboar
             {/* Left: controls — side-by-side GearShift + SpeedSelector, hints pinned to bottom */}
             <div
               className="flex flex-col gap-3 p-3 flex-shrink-0"
-              style={compact ? { minWidth: 0 } : { minWidth: 300, height: '100%' }}
+              style={compact ? { minWidth: 0 } : { minWidth: 420, height: '100%' }}
             >
-              <div className="flex gap-2" style={{ flex: 1, minHeight: 0, alignItems: 'flex-start' }}>
-                <div style={{ flex: 1, minWidth: 0 }}>
+              {/* <div className="flex gap-2" style={{ flex: 1.5, minHeight: 0, alignItems: 'flex-start' }}> */}
+              <div className="flex flex-col gap-2" style={{ flex: 1.5, minHeight: 0,}}>
+                {/* <div style={{ flex: 1, minWidth: 0 }}> */}
+                <div style={{ width: '100%', minWidth: 0 }}>
                   <GearShift
                     mode={actualMode}
                     onModeChange={requestModeChange}
                     disabled={serviceStatus.loading}
                   />
                 </div>
-                <div className="flex flex-col gap-3" style={{ flex: 1, minWidth: 0 }}>
+                {/* <div className="flex flex-col gap-3" style={{ flex: 1, minWidth: 0 }}> */}
+                <div className="flex flex-col gap-3" style={{ width: '100%', minWidth: 0 }}>
                   <SpeedSelector speed={speedLevel} onChange={setSpeedLevel} />
 
                   {/* Same look as SPEED; under it, where the taller gear column leaves room. */}
