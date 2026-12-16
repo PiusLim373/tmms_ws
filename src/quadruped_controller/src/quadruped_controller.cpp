@@ -1,5 +1,6 @@
 #include "quadruped_controller/quadruped_controller.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -142,6 +143,7 @@ QuadrupedController::QuadrupedController()
     std::bind(&QuadrupedController::quadrupedPauseCallback, this,
       std::placeholders::_1, std::placeholders::_2));
 
+  // HERE IS THE API CALLS TO UNITREE'S SPORT SERVICE
   motion_switcher_pub_ = create_publisher<unitree_api::msg::Request>(
     "/api/motion_switcher/request", rclcpp::QoS(10));
 
@@ -151,10 +153,9 @@ QuadrupedController::QuadrupedController()
   move_timer_ = create_wall_timer(
     2ms, std::bind(&QuadrupedController::moveTimerCallback, this));
 
-  // Euler needs to be refreshed at >=2Hz on hardware to hold the commanded
-  // attitude, or the robot reverts to default; 10Hz gives comfortable margin.
+  // A 20 Hz return trajectory avoids large steps while restoring the pose.
   pose_timer_ = create_wall_timer(
-    250ms, std::bind(&QuadrupedController::poseTimerCallback, this));
+    50ms, std::bind(&QuadrupedController::poseTimerCallback, this));
 
   main_status_timer_ = create_wall_timer(
     200ms, std::bind(&QuadrupedController::mainStatusTimerCallback, this));
@@ -238,6 +239,12 @@ bool QuadrupedController::rejectUnlessPaused(std::string & message)
   return true;
 }
 
+bool QuadrupedController::recoveryPending()
+{
+  std::lock_guard<std::mutex> lock(stand_lock_mutex_);
+  return stand_lock_transition_ == StandLockTransition::kWaitingForRecovery;
+}
+
 void QuadrupedController::staleAllInputsLocked()
 {
   // Backdate every input so nothing cached before the switch can drive the robot after
@@ -251,6 +258,7 @@ void QuadrupedController::staleAllInputsLocked()
 
 void QuadrupedController::cmdVelUiCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
 {
+  if (recoveryPending()) return;
   std::lock_guard<std::mutex> lock(vel_mutex_);
   if (!paused_) {
     return;
@@ -261,6 +269,7 @@ void QuadrupedController::cmdVelUiCallback(const geometry_msgs::msg::Twist::Shar
 
 void QuadrupedController::cmdVelTeleopCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
 {
+  if (recoveryPending()) return;
   std::lock_guard<std::mutex> lock(vel_mutex_);
   if (!paused_) {
     return;
@@ -322,7 +331,7 @@ void QuadrupedController::assistedTeleopTimerCallback()
       }
       if (!handle) {
         RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 10000, "assisted_teleop rejected the goal, retrying");
+          get_logger(), *get_clock(),                                   00, "assisted_teleop rejected the goal, retrying");
         assisted_teleop_state_ = TeleopGoal::kNone;
         return;
       }
@@ -357,40 +366,51 @@ void QuadrupedController::assistedTeleopTimerCallback()
 
 void QuadrupedController::sportStateCallback(
   const unitree_go::msg::SportModeState::SharedPtr msg)
-{
-  mode_ = msg->mode;
+  {
+    {
+    std::lock_guard<std::mutex> lock(sport_feedback_mutex_);
+    latest_sport_mode_ = msg->mode;
+    sport_stationary_ = std::isfinite(msg->velocity[0]) && std::isfinite(msg->velocity[1]) &&
+      std::isfinite(msg->yaw_speed) && std::abs(msg->velocity[0]) < 0.03f &&
+      std::abs(msg->velocity[1]) < 0.03f && std::abs(msg->yaw_speed) < 0.05f;
+    last_sport_feedback_time_ = std::chrono::steady_clock::now();
+    have_sport_feedback_ = true;
+    }
 
-  // msg->position is NOT used for quadruped_main_status.pose. It is the B2's own
-  // leg/IMU dead reckoning, zeroed at power-on and expressed in the robot's internal
-  // odom frame -- it never sees AMCL, so it cannot answer "where am I on the map" and
-  // plotting it against a map's origin/resolution is only right while odom agrees with
-  // map. That field comes from /amcl_pose; see amclPoseCallback.
-  //
-  // base_footprint -> base_link carries only the body's height/tilt above the
-  // flat ground plane; base_footprint's own planar pose comes from /dog_odom
-  // (see dogOdomCallback), so yaw is intentionally dropped here.
-  tf2::Quaternion body_q(
-    msg->imu_state.quaternion[1], msg->imu_state.quaternion[2],
-    msg->imu_state.quaternion[3], msg->imu_state.quaternion[0]);
-  double roll, pitch, yaw;
-  tf2::Matrix3x3(body_q).getRPY(roll, pitch, yaw);
+    
+    mode_ = msg->mode;
 
-  tf2::Quaternion tilt_q;
-  tilt_q.setRPY(roll, pitch, 0.0);
+    // msg->position is NOT used for quadruped_main_status.pose. It is the B2's own
+    // leg/IMU dead reckoning, zeroed at power-on and expressed in the robot's internal
+    // odom frame -- it never sees AMCL, so it cannot answer "where am I on the map" and
+    // plotting it against a map's origin/resolution is only right while odom agrees with
+    // map. That field comes from /amcl_pose; see amclPoseCallback.
+    //
+    // base_footprint -> base_link carries only the body's height/tilt above the
+    // flat ground plane; base_footprint's own planar pose comes from /dog_odom
+    // (see dogOdomCallback), so yaw is intentionally dropped here.
+    tf2::Quaternion body_q(
+      msg->imu_state.quaternion[1], msg->imu_state.quaternion[2],
+      msg->imu_state.quaternion[3], msg->imu_state.quaternion[0]);
+    double roll, pitch, yaw;
+    tf2::Matrix3x3(body_q).getRPY(roll, pitch, yaw);
 
-  geometry_msgs::msg::TransformStamped t;
-  t.header.stamp = this->now();
-  t.header.frame_id = "base_footprint";
-  t.child_frame_id = "base_link";
-  t.transform.translation.x = 0.0;
-  t.transform.translation.y = 0.0;
-  t.transform.translation.z = msg->body_height;
-  t.transform.rotation.x = tilt_q.x();
-  t.transform.rotation.y = tilt_q.y();
-  t.transform.rotation.z = tilt_q.z();
-  t.transform.rotation.w = tilt_q.w();
-  tf_broadcaster_->sendTransform(t);
-}
+    tf2::Quaternion tilt_q;
+    tilt_q.setRPY(roll, pitch, 0.0);
+
+    geometry_msgs::msg::TransformStamped t;
+    t.header.stamp = this->now();
+    t.header.frame_id = "base_footprint";
+    t.child_frame_id = "base_link";
+    t.transform.translation.x = 0.0;
+    t.transform.translation.y = 0.0;
+    t.transform.translation.z = msg->body_height;
+    t.transform.rotation.x = tilt_q.x();
+    t.transform.rotation.y = tilt_q.y();
+    t.transform.rotation.z = tilt_q.z();
+    t.transform.rotation.w = tilt_q.w();
+    tf_broadcaster_->sendTransform(t);
+  }
 
 void QuadrupedController::lowStateCallback(
   const unitree_go::msg::LowState::SharedPtr msg)
@@ -461,10 +481,51 @@ void QuadrupedController::clockTimerCallback()
 
 void QuadrupedController::mainStatusTimerCallback()
 {
+  bool pending;
+  std::chrono::steady_clock::time_point started;
+  {
+    std::lock_guard<std::mutex> lock(stand_lock_mutex_);
+    pending = stand_lock_transition_ == StandLockTransition::kWaitingForRecovery;
+    started = recovery_started_at_;
+  }
+  if (pending) {
+    bool fresh;
+    uint8_t observed_mode;
+    {
+      std::lock_guard<std::mutex> lock(sport_feedback_mutex_);
+      observed_mode = latest_sport_mode_;
+      fresh = have_sport_feedback_ &&
+        (std::chrono::steady_clock::now() - last_sport_feedback_time_ < 1s);
+    }
+    const bool elapsed = std::chrono::steady_clock::now() - started >= 5s;
+    if (!fresh || elapsed) {
+      {
+        std::lock_guard<std::mutex> lock(vel_mutex_);
+        staleAllInputsLocked();
+        input_was_fresh_ = false;
+      }
+      {
+        std::lock_guard<std::mutex> lock(stand_lock_mutex_);
+        stand_lock_transition_ = StandLockTransition::kNone;
+      }
+      if (fresh && observed_mode == 6) {
+        unitree_api::msg::Request req;
+        sport_req_.StandUp(req);
+        RCLCPP_INFO(get_logger(), "Recovery delay elapsed; StandUp requested");
+      } else if (!fresh) {
+        RCLCPP_ERROR(get_logger(), "Recovery wait cancelled: sport feedback is stale");
+      } else {
+        RCLCPP_ERROR(get_logger(), "Recovery wait cancelled: expected mode 6, received %u",
+          static_cast<unsigned int>(observed_mode));
+      }
+      pending = false;
+    }
+  }
   tmms_msgs::msg::QuadrupedMainStatus status;
   status.pose = pose_;
   status.battery_percentage = battery_soc_;
-  status.robot_mode = modeToString(mode_);
+  status.robot_mode = pending ? tmms_msgs::msg::QuadrupedMainStatus::RECOVERY_STAND :
+    modeToString(mode_);
   {
     std::lock_guard<std::mutex> lock(vel_mutex_);
     status.is_paused = paused_;
@@ -487,11 +548,13 @@ std::string QuadrupedController::modeToString(uint8_t mode) const
     case 0: return Status::ROBOT_IDLE;
     case 1: return Status::BALANCE_STAND;
     case 2: return Status::POSE;
+    case 20: return Status::POSE;
     case 3: return Status::LOCOMOTION;
     case 5: return Status::LIE_DOWN;
     case 6: return Status::JOINT_LOCK;
     case 7: return Status::DAMPING;
     case 8: return Status::RECOVERY_STAND;
+    case 9: return Status::BALANCE_STAND;
     case 10: return Status::SIT;
     case 11: return Status::FRONT_FLIP;
     case 12: return Status::FRONT_JUMP;
@@ -502,6 +565,7 @@ std::string QuadrupedController::modeToString(uint8_t mode) const
 
 void QuadrupedController::moveTimerCallback()
 {
+  if (recoveryPending()) return;
   float lx, ly, az;
   ControlMode mode;
   bool publish_move;
@@ -543,6 +607,8 @@ void QuadrupedController::moveTimerCallback()
   }
 
   if (mode == ControlMode::kMove && publish_move) {
+    std::lock_guard<std::mutex> lock(vel_mutex_);
+    if (control_mode_ != ControlMode::kMove) return;
     unitree_api::msg::Request req;
     sport_req_.Move(req, lx, ly, az);
 
@@ -556,43 +622,212 @@ void QuadrupedController::moveTimerCallback()
 
 void QuadrupedController::poseTimerCallback()
 {
-  ControlMode mode;
-  float roll, pitch, yaw;
-
+  const auto now = std::chrono::steady_clock::now();
+  uint8_t observed_mode;
+  bool fresh, stationary;
+  std::chrono::steady_clock::time_point feedback_time;
   {
-    std::lock_guard<std::mutex> lock(vel_mutex_);
-    mode = control_mode_;
-    roll = pose_roll_;
-    pitch = pose_pitch_;
-    yaw = pose_yaw_;
+    std::lock_guard<std::mutex> lock(sport_feedback_mutex_);
+    observed_mode = latest_sport_mode_;
+    feedback_time = last_sport_feedback_time_;
+    fresh = have_sport_feedback_ && now - feedback_time < 1s;
+    stationary = sport_stationary_;
   }
 
-  if (mode == ControlMode::kPose) {
-    unitree_api::msg::Request req;
-    sport_req_.Euler(req, roll, pitch, yaw);
+  // Serialize state changes and publication, including cancellation and movement.
+  std::lock_guard<std::mutex> lock(vel_mutex_);
+  if (control_mode_ == ControlMode::kMove || control_mode_ == ControlMode::kBlocked) return;
+  if (!fresh || ((control_mode_ == ControlMode::kStopping ||
+    control_mode_ == ControlMode::kWaitingForPose ||
+    control_mode_ == ControlMode::kSettling ||
+    control_mode_ == ControlMode::kWaitingForStandLock ||
+    control_mode_ == ControlMode::kWaitingForWalk) &&
+    now - pose_transition_started_ > 10s))
+  {
+    control_mode_ = ControlMode::kBlocked;
+    staleAllInputsLocked();
+    RCLCPP_ERROR(get_logger(), "Pose transition failed or sport feedback stale; motion disabled");
+    return;
   }
+  if (control_mode_ == ControlMode::kStopping) {
+    if (feedback_time <= pose_transition_started_ || !stationary) return;
+    if (observed_mode == 20) {
+      control_mode_ = ControlMode::kPose;
+      if (pose_lower_body_) publishBodyHeight(-0.15f);
+    } else if (observed_mode == 9) {
+      publishB2Euler(0.0f, 0.0f, 0.0f);
+      control_mode_ = ControlMode::kWaitingForPose;
+      pose_transition_started_ = now;
+    } else {
+      control_mode_ = ControlMode::kBlocked;
+      RCLCPP_ERROR(get_logger(), "Pose refused: unexpected sport mode %u", observed_mode);
+    }
+    return;
+  }
+  if (control_mode_ == ControlMode::kWaitingForPose) {
+    if (feedback_time > pose_transition_started_ && observed_mode == 20) {
+      control_mode_ = ControlMode::kPose;
+      if (pose_lower_body_) publishBodyHeight(-0.15f);
+      RCLCPP_INFO(get_logger(), "Pose mode 20 confirmed");
+    }
+    return;
+  }
+  if (control_mode_ == ControlMode::kWaitingForStandLock) {
+    if (feedback_time > pose_transition_started_ && observed_mode == 6) {
+      unitree_api::msg::Request req;
+      sport_req_.BalanceStand(req);
+      control_mode_ = ControlMode::kWaitingForWalk;
+      pose_transition_started_ = now;
+      RCLCPP_INFO(get_logger(), "Stand lock mode 6 confirmed; BalanceStand requested");
+    }
+    return;
+  }
+  if (control_mode_ == ControlMode::kWaitingForWalk) {
+    if (feedback_time > pose_transition_started_ && observed_mode == 9) {
+      staleAllInputsLocked();
+      input_was_fresh_ = false;
+      control_mode_ = ControlMode::kMove;
+      RCLCPP_INFO(get_logger(), "Walking mode 9 confirmed; motion enabled");
+    }
+    return;
+  }
+  if (observed_mode != 20) {
+    control_mode_ = ControlMode::kBlocked;
+    staleAllInputsLocked();
+    RCLCPP_ERROR(get_logger(), "Pose aborted: sport mode changed to %u", observed_mode);
+    return;
+  }
+  if (control_mode_ == ControlMode::kSettling) {
+    if (now - pose_transition_started_ < 200ms) return;
+    unitree_api::msg::Request req;
+    sport_req_.StandUp(req);
+    control_mode_ = ControlMode::kWaitingForStandLock;
+    pose_transition_started_ = now;
+    RCLCPP_INFO(get_logger(), "Neutral pose requested; waiting for stand lock mode 6");
+    return;
+  }
+  const bool returning = control_mode_ == ControlMode::kReturning;
+  if (!returning && pose_target_sent_) return;
+  float remaining = 1.0f;
+  if (returning) {
+    constexpr float kReturnDurationSeconds = 1.5f;
+    const float elapsed = std::chrono::duration<float>(now - pose_transition_started_).count();
+    const float progress = std::clamp(elapsed / kReturnDurationSeconds, 0.0f, 1.0f);
+    // Smoothstep starts and finishes with zero target velocity.
+    remaining = 1.0f - progress * progress * (3.0f - 2.0f * progress);
+    if (pose_lower_body_) publishBodyHeight(return_start_height_ * remaining);
+  }
+  commanded_roll_ = returning ? return_start_roll_ * remaining : pose_roll_;
+  commanded_pitch_ = returning ? return_start_pitch_ * remaining : pose_pitch_;
+  commanded_yaw_ = returning ? return_start_yaw_ * remaining : pose_yaw_;
+  publishB2Euler(commanded_roll_, commanded_pitch_, commanded_yaw_);
+  if (!returning) pose_target_sent_ = true;
+  if (returning && remaining == 0.0f)
+  {
+    pose_lower_body_ = false;
+    // Allow the neutral commands time to reach the robot before requesting StandUp.
+    control_mode_ = ControlMode::kSettling;
+    pose_transition_started_ = now;
+  }
+}
+
+void QuadrupedController::publishB2Euler(float roll, float pitch, float yaw)
+{
+  constexpr int32_t kFreeEulerApiId = 1051;
+  unitree_api::msg::Request req;
+  req.header.identity.api_id = kFreeEulerApiId;
+  req.parameter = nlohmann::json{{"x", roll}, {"y", pitch}, {"z", yaw}}.dump();
+  sport_request_raw_pub_->publish(req);
 }
 
 void QuadrupedController::publishBodyHeight(float height)
 {
-  // ROBOT_SPORT_API_ID_BODYHEIGHT: B2-only, not defined in ros2_sport_client.h.
-  constexpr int32_t kBodyHeightApiId = 1013;
+  last_body_height_.store(height);
   unitree_api::msg::Request req;
-  req.header.identity.api_id = kBodyHeightApiId;
+  req.header.identity.api_id = 1013;
   req.parameter = nlohmann::json{{"data", height}}.dump();
   sport_request_raw_pub_->publish(req);
 }
 
+void QuadrupedController::beginPoseReturnLocked()
+{
+  return_start_roll_ = commanded_roll_;
+  return_start_pitch_ = commanded_pitch_;
+  return_start_yaw_ = commanded_yaw_;
+  return_start_height_ = last_body_height_.load();
+  pose_transition_started_ = std::chrono::steady_clock::now();
+  control_mode_ = ControlMode::kReturning;
+}
+
+bool QuadrupedController::startPose(
+  float roll, float pitch, float yaw, std::string & message, bool lower_body)
+{
+  if (!std::isfinite(roll) || !std::isfinite(pitch) || !std::isfinite(yaw))
+  {
+    message = "Pose refused: angles must be finite";
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(sport_feedback_mutex_);
+    if (!have_sport_feedback_ || std::chrono::steady_clock::now() - last_sport_feedback_time_ >= 1s ||
+      latest_sport_mode_ != 9)
+    {
+      message = "Pose refused: fresh sport mode 9 required";
+      return false;
+    }
+  }
+  std::lock_guard<std::mutex> lock(vel_mutex_);
+  if (control_mode_ != ControlMode::kMove) {
+    message = "Pose refused: another pose transition is active or motion is blocked";
+    return false;
+  }
+  staleAllInputsLocked();
+  input_was_fresh_ = false;
+  pose_roll_ = roll;
+  pose_pitch_ = pitch;
+  pose_yaw_ = yaw;
+  pose_target_sent_ = false;
+  pose_lower_body_ = lower_body;
+  commanded_roll_ = commanded_pitch_ = commanded_yaw_ = 0.0f;
+  control_mode_ = ControlMode::kStopping;
+  pose_transition_started_ = std::chrono::steady_clock::now();
+  unitree_api::msg::Request req;
+  sport_req_.StopMove(req);
+  message = "Pose requested; waiting for stationary feedback and mode 20";
+  return true;
+}
+
 void QuadrupedController::deactivatePose()
 {
-  unitree_api::msg::Request req;
-  sport_req_.Euler(req, 0.0f, 0.0f, 0.0f);
   std::lock_guard<std::mutex> lock(vel_mutex_);
-  control_mode_ = ControlMode::kMove;
+  // Cancel pending publications. Other commands explicitly select the next robot state.
+  if (control_mode_ != ControlMode::kMove) control_mode_ = ControlMode::kBlocked;
+  staleAllInputsLocked();
+  input_was_fresh_ = false;
 }
 
 bool QuadrupedController::executeCmd(const std::string & cmd, std::string & message)
 {
+  if (recoveryPending()) {
+    message = "Command refused: recovery wait is in progress";
+    return false;
+  }
+  // take a snapshot of the latest sport mode and whether the feedback is fresh, so that we can make decisions based on that without holding the lock for too long.
+  uint8_t observed_mode;
+  bool feedback_is_fresh;
+
+  {
+    std::lock_guard<std::mutex> lock(sport_feedback_mutex_);
+
+    observed_mode = latest_sport_mode_;
+
+    feedback_is_fresh =
+      have_sport_feedback_ &&
+      (std::chrono::steady_clock::now() - last_sport_feedback_time_
+        < std::chrono::seconds(1));
+  }
+
+
   unitree_api::msg::Request req;
   if (cmd == "stand_down") {
     sport_req_.StandDown(req);
@@ -601,32 +836,91 @@ bool QuadrupedController::executeCmd(const std::string & cmd, std::string & mess
     message = "Standing down";
     RCLCPP_INFO(get_logger(), "Stand down");
   } else if (cmd == "stand_up") {
-    sport_req_.StandUp(req);
-    publishBodyHeight(0.0f);
-    deactivatePose();
-    message = "Standing up (joint lock)";
-    RCLCPP_INFO(get_logger(), "Stand up");
-  } else if (cmd == "balance_stand") {
-    bool skip_motion_switcher_call;
-    {
-      std::lock_guard<std::mutex> lock(vel_mutex_);
-      skip_motion_switcher_call =
-        (control_mode_ == ControlMode::kPose) || (last_cmd_ == "balance_stand");
+    if (feedback_is_fresh && observed_mode == 7) {
+      publishBodyHeight(0.0f);
+      deactivatePose();
+      {
+        std::lock_guard<std::mutex> lock(vel_mutex_);
+        staleAllInputsLocked();
+        input_was_fresh_ = false;
+      }
+      sport_req_.RecoveryStand(req);
+      {
+        std::lock_guard<std::mutex> lock(stand_lock_mutex_);
+        stand_lock_transition_ = StandLockTransition::kWaitingForRecovery;
+        recovery_started_at_ = std::chrono::steady_clock::now();
+      }
+      message = "Recovery requested; waiting 5 seconds before stand lock";
+    } else if (feedback_is_fresh && observed_mode == 9) {
+      publishBodyHeight(0.0f);
+      deactivatePose();
+      sport_req_.StandUp(req);
+      message = "Stand lock requested";
+    } else if (feedback_is_fresh && observed_mode == 6) {
+      message = "Robot already reports stand lock";
+    } else {
+      message = "Stand lock refused: robot state is unknown or transitioning";
+      return false;
     }
 
+  } else if (cmd == "balance_stand") {
+    {
+      std::lock_guard<std::mutex> lock(vel_mutex_);
+      if (control_mode_ == ControlMode::kPose) {
+        beginPoseReturnLocked();
+        message = "Returning pose to neutral, then requesting stand lock and balance stand";
+        return true;
+      }
+      if (control_mode_ == ControlMode::kReturning ||
+        control_mode_ == ControlMode::kSettling ||
+        control_mode_ == ControlMode::kWaitingForStandLock ||
+        control_mode_ == ControlMode::kWaitingForWalk) {
+        message = "Return to balance stand is already in progress";
+        return true;
+      }
+      if (control_mode_ == ControlMode::kStopping || control_mode_ == ControlMode::kWaitingForPose) {
+        message = "Balance stand deferred: pose entry is still in progress";
+        return false;
+      }
+      if (control_mode_ != ControlMode::kMove) {
+        if (feedback_is_fresh && observed_mode == 9) {
+          if (pose_lower_body_) {
+            publishBodyHeight(0.0f);
+            pose_lower_body_ = false;
+          }
+          staleAllInputsLocked();
+          control_mode_ = ControlMode::kMove;
+          message = "Balance stand confirmed; motion enabled";
+          return true;
+        }
+        if (feedback_is_fresh && observed_mode == 20) {
+          if (!pose_target_sent_) {
+            message = "Balance stand refused: pose target is unknown; use the physical remote";
+            return false;
+          }
+          beginPoseReturnLocked();
+          message = "Returning pose to neutral, then requesting stand lock and balance stand";
+          return true;
+        }
+        if (feedback_is_fresh && observed_mode == 6) {
+          sport_req_.BalanceStand(req);
+          control_mode_ = ControlMode::kWaitingForWalk;
+          pose_transition_started_ = std::chrono::steady_clock::now();
+          message = "Stand lock confirmed; balance stand requested";
+          return true;
+        }
+        message = "Balance stand refused: pose transition unresolved; check robot mode";
+        return false;
+      }
+    }
     publishBodyHeight(0.0f);
-    deactivatePose();
-
-    if (skip_motion_switcher_call) {
-      // Either resuming from bend_down (which never left "normal"/BalanceStand
-      // motion-switcher mode, it just overlaid an Euler pose on top of it) or
-      // already in balance_stand (e.g. a redundant click after a UI refresh) —
-      // re-selecting "normal" + BalanceStand here re-triggers ~10s of internal
-      // recovery checks that block cmd_vel the whole time, so skip it.
-      message = "Balance stand (already active or resumed from bend down)";
-      RCLCPP_INFO(
-        get_logger(),
-        "Balance stand, skipped mode re-select (already balance_stand or resumed from bend down)");
+    bool already_requested;
+    {
+      std::lock_guard<std::mutex> lock(vel_mutex_);
+      already_requested = last_cmd_ == "balance_stand";
+    }
+    if (already_requested) {
+      message = "Balance stand already requested";
     } else {
       unitree_api::msg::Request select_mode_req;
       select_mode_req.header.identity.api_id =
@@ -634,8 +928,7 @@ bool QuadrupedController::executeCmd(const std::string & cmd, std::string & mess
       select_mode_req.parameter = nlohmann::json{{"name", "normal"}}.dump();
       motion_switcher_pub_->publish(select_mode_req);
       sport_req_.BalanceStand(req);
-      message = "Balance stand (locomotion), motion switched to normal mode";
-      RCLCPP_INFO(get_logger(), "Balance stand, motion switched to normal mode");
+      message = "Balance stand requested";
     }
   } else if (cmd == "damp") {
     sport_req_.Damp(req);
@@ -650,16 +943,7 @@ bool QuadrupedController::executeCmd(const std::string & cmd, std::string & mess
     message = "Recovery stand";
     RCLCPP_INFO(get_logger(), "Recovery stand");
   } else if (cmd == "bend_down") {
-    publishBodyHeight(-0.15f);
-    {
-      std::lock_guard<std::mutex> lock(vel_mutex_);
-      pose_roll_ = 0.0f;
-      pose_pitch_ = 0.35f;
-      pose_yaw_ = 0.0f;
-      control_mode_ = ControlMode::kPose;
-    }
-    message = "Bend down (pitch 0.35 rad, height -0.15 m)";
-    RCLCPP_INFO(get_logger(), "Bend down (pitch 0.35 rad, height -0.15 m)");
+    return startPose(0.0f, 0.60f, 0.0f, message, true);
   } else {
     message = "Unknown command: " + cmd;
     RCLCPP_WARN(get_logger(), "Unknown quadruped command: %s", cmd.c_str());
@@ -698,8 +982,13 @@ void QuadrupedController::quadrupedPauseCallback(
 
     // Explicit stop on entering pause rather than waiting for the staleness path, so the
     // robot is guaranteed stationary the moment the operator takes over.
-    unitree_api::msg::Request req_zero;
-    sport_req_.Move(req_zero, 0.0f, 0.0f, 0.0f);
+    {
+      std::lock_guard<std::mutex> lock(vel_mutex_);
+      if (control_mode_ == ControlMode::kMove) {
+        unitree_api::msg::Request req_zero;
+        sport_req_.Move(req_zero, 0.0f, 0.0f, 0.0f);
+      }
+    }
     consolidated_pub_->publish(geometry_msgs::msg::Twist{});
     assistedTeleopTimerCallback();
 
@@ -709,18 +998,10 @@ void QuadrupedController::quadrupedPauseCallback(
     return;
   }
 
-  // Unpausing has to leave the robot walkable, or nav2 would command a base that is
-  // holding an Euler pose and never moves. balance_stand runs deactivatePose(), which
-  // sets control_mode_ back to kMove.
-  //
-  // vel_mutex_ must NOT be held here: executeCmd takes it itself, and calls
-  // deactivatePose() which takes it again.
+  // Begin the asynchronous pose exit if necessary. Navigation remains paused
+  // until a later request, after feedback confirms the walking state.
   std::string cmd_message;
   if (!executeCmd("balance_stand", cmd_message)) {
-    // Currently unreachable -- executeCmd only returns false for an unrecognised command
-    // string; the sport request is fire-and-forget with no acknowledgement read back.
-    // Kept so this becomes real protection if executeCmd ever waits on
-    // /api/sport/response.
     res->success = false;
     res->message = "Unpause aborted, could not enter balance_stand: " + cmd_message;
     RCLCPP_ERROR(get_logger(), "%s", res->message.c_str());
@@ -729,6 +1010,11 @@ void QuadrupedController::quadrupedPauseCallback(
 
   {
     std::lock_guard<std::mutex> lock(vel_mutex_);
+    if (control_mode_ != ControlMode::kMove) {
+      res->success = false;
+      res->message = "Unpause deferred: waiting for balance stand; retry once mode 9 is confirmed";
+      return;
+    }
     paused_ = false;
     staleAllInputsLocked();
   }
@@ -743,39 +1029,46 @@ void QuadrupedController::quadrupedPoseCallback(
   const tmms_msgs::srv::PoseTrigger::Request::SharedPtr req,
   tmms_msgs::srv::PoseTrigger::Response::SharedPtr res)
 {
+  if (recoveryPending()) {
+    res->success = false;
+    res->message = "Command refused: recovery wait is in progress";
+    return;
+  }
   if (rejectUnlessPaused(res->message)) {
     res->success = false;
     return;
   }
   if (req->activate) {
-    {
-      std::lock_guard<std::mutex> lock(vel_mutex_);
-      pose_roll_ = static_cast<float>(req->roll);
-      pose_pitch_ = static_cast<float>(req->pitch);
-      pose_yaw_ = static_cast<float>(req->yaw);
-      control_mode_ = ControlMode::kPose;
-    }
-    res->message = "Pose activated";
-    RCLCPP_INFO(
-      get_logger(), "Pose activated: roll=%.3f pitch=%.3f yaw=%.3f",
-      req->roll, req->pitch, req->yaw);
+    res->success = startPose(
+      static_cast<float>(req->roll), static_cast<float>(req->pitch),
+      static_cast<float>(req->yaw), res->message);
   } else {
-    deactivatePose();
-    res->message = "Pose deactivated, returning to neutral";
-    RCLCPP_INFO(get_logger(), "Pose deactivated, returning to neutral");
+    res->success = executeCmd("balance_stand", res->message);
   }
-  res->success = true;
 }
 
 void QuadrupedController::quadrupedHeightCallback(
   const tmms_msgs::srv::FloatTrigger::Request::SharedPtr req,
   tmms_msgs::srv::FloatTrigger::Response::SharedPtr res)
 {
+  if (recoveryPending()) {
+    res->success = false;
+    res->message = "Command refused: recovery wait is in progress";
+    return;
+  }
   if (rejectUnlessPaused(res->message)) {
     res->success = false;
     return;
   }
-  publishBodyHeight(static_cast<float>(req->data));
+  {
+    std::lock_guard<std::mutex> lock(vel_mutex_);
+    if (control_mode_ == ControlMode::kReturning || control_mode_ == ControlMode::kSettling) {
+      res->success = false;
+      res->message = "Body height change refused: pose return is in progress";
+      return;
+    }
+    publishBodyHeight(static_cast<float>(req->data));
+  }
   res->success = true;
   res->message = "Body height set to " + std::to_string(req->data) + " m";
   RCLCPP_INFO(get_logger(), "Body height set to %.3f m", req->data);
