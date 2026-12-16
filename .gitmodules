@@ -22,3 +22,6 @@
 	path = src/utils/livox_ros_driver2
 	url = git@github.com:PiusLim373/livox_ros_driver2.git
 	branch = tmms
+[submodule "z2mini_ws"]
+	path = z2mini_ws
+	url = https://github.com/aryaman813/z2mini_ws.git
